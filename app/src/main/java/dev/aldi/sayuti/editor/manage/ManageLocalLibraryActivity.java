@@ -26,6 +26,8 @@ import com.sketchware.remod.databinding.LibraryDownloaderDialogBinding;
 import com.sketchware.remod.databinding.ManageLocallibrariesBinding;
 import com.sketchware.remod.databinding.ViewItemLocalLibBinding;
 
+import org.cosmic.ide.dependency.resolver.api.Artifact;
+
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedList;
@@ -50,6 +52,7 @@ public class ManageLocalLibraryActivity extends AppCompatActivity implements Vie
     private ArrayList<HashMap<String, Object>> project_used_libs = new ArrayList<>();
     private BuildSettings buildSettings;
 
+    private final Gson gson = new Gson();
     private ManageLocallibrariesBinding binding;
 
     @Override
@@ -91,6 +94,7 @@ public class ManageLocalLibraryActivity extends AppCompatActivity implements Vie
                 .setView(view)
                 .setCancelable(true)
                 .create();
+
         downloadButton.setOnClickListener(v1 -> {
             String url = Objects.requireNonNull(dependencyInput.getText()).toString();
             if (url.isEmpty()) {
@@ -106,6 +110,7 @@ public class ManageLocalLibraryActivity extends AppCompatActivity implements Vie
             downloadButton.setEnabled(false);
             dependencyInput.setEnabled(false);
             downloadButton.setText("Downloading...");
+            dialogBinding.progressText.setText("Looking for dependency...");
             dialog.setCancelable(false);
 
             var group = parts[0];
@@ -133,77 +138,23 @@ public class ManageLocalLibraryActivity extends AppCompatActivity implements Vie
 
                 resolver.resolveDependency(new DependencyResolver.DependencyResolverCallback() {
                     @Override
-                    public void invalidPackaging(@NonNull String dep) {
-                        handler.post(() -> {
-                            new SetTextRunnable("Invalid packaging for dependency \"" + dep + "\"");
-                            downloadButton.setText("Download");
-                            downloadButton.setEnabled(true);
-                            dependencyInput.setEnabled(true);
-                            dialog.setCancelable(true);
-                        });
+                    public void onResolving(@NonNull Artifact artifact, @NonNull Artifact dependency) {
+                        handler.post(new SetTextRunnable("Resolving " + dependency + " for " + artifact + "..."));
                     }
 
                     @Override
-                    public void dexing(@NonNull String dep) {
-                        handler.post(new SetTextRunnable("Dexing dependency \"" + dep + "\"..."));
-                        dialog.setCancelable(false);
+                    public void onResolutionComplete(@NonNull Artifact dep) {
+                        handler.post(new SetTextRunnable("Dependency " + dep + " resolved"));
                     }
 
                     @Override
-                    public void dexingFailed(@NonNull String dependency, @NonNull Exception e) {
-                        handler.post(() -> {
-                            dialog.dismiss();
-                            SketchwareUtil.showAnErrorOccurredDialog(ManageLocalLibraryActivity.this,
-                                    "Dexing dependency \"" + dependency + "\" failed: " + Log.getStackTraceString(e));
-                        });
+                    public void onArtifactFound(@NonNull Artifact dep) {
+                        handler.post(new SetTextRunnable("Found " + dep + " in " + dep.getRepository().getName()));
                     }
 
                     @Override
-                    public void log(@NonNull String msg) {
-                        handler.post(new SetTextRunnable(msg));
-                    }
-
-                    @Override
-                    public void downloading(@NonNull String dep) {
-                        handler.post(new SetTextRunnable("Downloading \"" + dep + "\"..."));
-                        dialog.setCancelable(false);
-                    }
-
-                    @Override
-                    public void startResolving(@NonNull String dep) {
-                        handler.post(new SetTextRunnable("Searching for dependency \"" + dep + "\"..."));
-                        dialog.setCancelable(false);
-                    }
-
-                    @Override
-                    public void onTaskCompleted(@NonNull List<String> dependencies) {
-                        handler.post(() -> {
-                            dialog.dismiss();
-                            if (!notAssociatedWithProject) {
-                                log("Enabling downloaded dependencies");
-                                var fileContent = FileUtil.readFile(local_lib_file);
-                                var enabledLibs = new Gson().fromJson(fileContent, Helper.TYPE_MAP_LIST);
-                                enabledLibs.addAll(dependencies.stream().map(ManageLocalLibraryActivity::createLibraryMap).collect(Collectors.toUnmodifiableList()));
-                                FileUtil.writeFile(local_lib_file, new Gson().toJson(enabledLibs));
-                            }
-                            loadFiles();
-                        });
-                    }
-
-                    @Override
-                    public void onDependencyNotFound(@NonNull String dep) {
-                        handler.post(() -> {
-                            downloadButton.setText("Download");
-                            downloadButton.setEnabled(true);
-                            dependencyInput.setEnabled(true);
-                            dialogBinding.progressText.setText("Dependency \"" + dep + "\" not found");
-                            dialog.setCancelable(true);
-                        });
-                    }
-
-                    @Override
-                    public void onDependencyResolveFailed(@NonNull Exception e) {
-                        handler.post(new SetTextRunnable(e.getMessage()));
+                    public void onArtifactNotFound(@NonNull Artifact dep) {
+                        handler.post(new SetTextRunnable("Dependency " + dep + " not found"));
                         downloadButton.setText("Download");
                         downloadButton.setEnabled(true);
                         dependencyInput.setEnabled(true);
@@ -211,8 +162,88 @@ public class ManageLocalLibraryActivity extends AppCompatActivity implements Vie
                     }
 
                     @Override
-                    public void onDependencyResolved(@NonNull String dep) {
-                        handler.post(new SetTextRunnable("Dependency \"" + dep + "\" resolved"));
+                    public void onSkippingResolution(@NonNull Artifact dep) {
+                        handler.post(new SetTextRunnable("Skipping resolution for " + dep));
+                    }
+
+                    @Override
+                    public void onVersionNotFound(@NonNull Artifact dep) {
+                        handler.post(new SetTextRunnable("Version not available for " + dep));
+                    }
+
+                    @Override
+                    public void onDependenciesNotFound(@NonNull Artifact dep) {
+                        handler.post(() -> {
+                            new SetTextRunnable("Dependencies not found for \"" + dep + "\"");
+                        });
+                    }
+
+                    @Override
+                    public void onInvalidScope(@NonNull Artifact dep, @NonNull String scope) {
+                        handler.post(new SetTextRunnable("Invalid scope for " + dep + ": " + scope));
+                    }
+
+                    @Override
+                    public void invalidPackaging(@NonNull Artifact dep) {
+                        handler.post(new SetTextRunnable("Invalid packaging for dependency " + dep));
+                    }
+
+
+                    @Override
+                    public void onDownloadStart(@NonNull Artifact dep) {
+                        handler.post(new SetTextRunnable("Downloading dependency " + dep + "..."));
+                    }
+
+                    @Override
+                    public void onDownloadEnd(@NonNull Artifact dep) {
+                        handler.post(new SetTextRunnable("Dependency downloaded successfully"));
+                    }
+
+                    @Override
+                    public void onDownloadError(@NonNull Artifact dep, @NonNull Throwable e) {
+                        handler.post(() -> {
+                            downloadButton.setText("Download");
+                            downloadButton.setEnabled(true);
+                            dependencyInput.setEnabled(true);
+                            dialog.setCancelable(true);
+                            SketchwareUtil.showAnErrorOccurredDialog(ManageLocalLibraryActivity.this, "Downloading dependency '" + dep + "' failed: " + Log.getStackTraceString(e));
+                        });
+                    }
+
+                    @Override
+                    public void unzipping(@NonNull Artifact artifact) {
+                        handler.post(new SetTextRunnable("Unzipping dependency " + artifact));
+                    }
+
+                    @Override
+                    public void dexing(@NonNull Artifact dep) {
+                        handler.post(new SetTextRunnable("Dexing dependency " + dep));
+                    }
+
+                    @Override
+                    public void dexingFailed(@NonNull Artifact dependency, @NonNull Exception e) {
+                        handler.post(() -> {
+                            downloadButton.setText("Download");
+                            downloadButton.setEnabled(true);
+                            dependencyInput.setEnabled(true);
+                            dialog.setCancelable(true);
+                            SketchwareUtil.showAnErrorOccurredDialog(ManageLocalLibraryActivity.this, "Dexing dependency '" + dependency + "' failed: " + Log.getStackTraceString(e));
+                        });
+                    }
+
+                    @Override
+                    public void onTaskCompleted(@NonNull List<String> dependencies) {
+                        handler.post(() -> {
+                            dialog.dismiss();
+                            if (!notAssociatedWithProject) {
+                                new SetTextRunnable("Adding dependencies to project...").run();
+                                var fileContent = FileUtil.readFile(local_lib_file);
+                                var enabledLibs = gson.fromJson(fileContent, Helper.TYPE_MAP_LIST);
+                                enabledLibs.addAll(dependencies.stream().map(ManageLocalLibraryActivity::createLibraryMap).collect(Collectors.toUnmodifiableList()));
+                                FileUtil.writeFile(local_lib_file, gson.toJson(enabledLibs));
+                            }
+                            loadFiles();
+                        });
                     }
                 });
             });
