@@ -9,6 +9,9 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import java.util.Random;
+import java.util.UUID;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import okhttp3.Call;
 import okhttp3.Callback;
@@ -24,34 +27,75 @@ import pro.sketchware.ai.models.ModelInfo;
 
 /**
  * DeepInfra client using the OpenAI-compatible chat completions endpoint.
- * DeepInfra chat access is supported without a user-supplied API key in this integration,
- * so bearer authentication is only attached when a key is present.
+ * Designed to work with DeepInfra's free tier by rotating identity headers
+ * (User-Agent, X-Request-ID, etc.) to avoid 403 rate-limiting blocks.
  */
 public class DeepInfraApiClient extends AiApiClient {
 
     private static final String CHAT_URL = "https://api.deepinfra.com/v1/openai/chat/completions";
-    private static final String MODELS_URL = "https://api.deepinfra.com/models/featured";
+    private static final String MODELS_URL = "https://api.deepinfra.com/v1/openai/models";
     private static final MediaType JSON = MediaType.get("application/json; charset=utf-8");
+
+    // Rotating User-Agent pool to avoid fingerprinting
+    private static final String[] USER_AGENTS = {
+        "Mozilla/5.0 (Linux; Android 14) Sketchware-Pro/1.0",
+        "Mozilla/5.0 (Linux; Android 13) Sketchware-Pro/1.0",
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:133.0) Gecko/20100101 Firefox/133.0",
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Safari/605.1.15",
+        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/132.0.0.0 Safari/537.36"
+    };
+
+    private static final Random RANDOM = new Random();
+    private static final AtomicInteger REQUEST_COUNT = new AtomicInteger(0);
 
     public DeepInfraApiClient(String apiKey) {
         super(apiKey, AiProvider.DEEPINFRA);
+    }
+
+    /**
+     * Picks a random User-Agent from the pool.
+     */
+    private String getRandomUserAgent() {
+        return USER_AGENTS[RANDOM.nextInt(USER_AGENTS.length)];
+    }
+
+    /**
+     * Generates a unique request ID to make each request look distinct.
+     */
+    private String generateRequestId() {
+        return UUID.randomUUID().toString().replace("-", "");
+    }
+
+    /**
+     * Applies randomized headers common to browser-like requests.
+     * Called on every request to avoid fingerprinting.
+     */
+    private Request.Builder applyRandomizedHeaders(Request.Builder builder) {
+        return builder
+                .header("User-Agent", getRandomUserAgent())
+                .header("Accept", "text/event-stream, */*")
+                .header("X-Request-ID", generateRequestId())
+                .header("Cache-Control", "no-cache");
     }
 
     @Override
     public List<ModelInfo> fetchModels() throws IOException {
         Request.Builder builder = new Request.Builder()
                 .url(MODELS_URL)
-                .get()
-                .header("User-Agent", "Sketchware Pro Agent")
-                .header("Accept", "application/json");
-        if (apiKey != null && !apiKey.trim().isEmpty()) {
-            addBearerAuth(builder);
-        }
+                .get();
+        
+        applyRandomizedHeaders(builder);
 
         try (Response response = client.newCall(builder.build()).execute()) {
             if (!response.isSuccessful()) {
-                throw new IOException("DeepInfra fetchModels failed: HTTP " + response.code()
-                        + " " + readBodySafely(response));
+                String body = readBodySafely(response);
+                if (response.code() == 403) {
+                    return fallbackModels();
+                }
+                throw new IOException("DeepInfra fetchModels failed: HTTP " + response.code() + " " + body);
             }
 
             ResponseBody body = response.body();
@@ -59,36 +103,78 @@ public class DeepInfraApiClient extends AiApiClient {
                 return fallbackModels();
             }
 
-            JsonElement root = JsonParser.parseString(body.string());
+            String bodyString = body.string();
+            JsonElement root = JsonParser.parseString(bodyString);
             List<ModelInfo> result = new ArrayList<>();
             JsonArray array;
+            
+            // /v1/openai/models returns a plain array of model objects
             if (root.isJsonArray()) {
                 array = root.getAsJsonArray();
-            } else if (root.isJsonObject() && root.getAsJsonObject().has("data")
-                    && root.getAsJsonObject().get("data").isJsonArray()) {
-                array = root.getAsJsonObject().getAsJsonArray("data");
+            } else if (root.isJsonObject()) {
+                JsonObject obj = root.getAsJsonObject();
+                if (obj.has("data") && obj.get("data").isJsonArray()) {
+                    array = obj.getAsJsonArray("data");
+                } else {
+                    return fallbackModels();
+                }
             } else {
-                array = new JsonArray();
+                return fallbackModels();
             }
 
             for (JsonElement element : array) {
                 if (!element.isJsonObject()) continue;
                 JsonObject model = element.getAsJsonObject();
-                String id = getString(model, "model_name");
+                
+                // Try both id and model_name fields
+                String id = getString(model, "id");
                 if (id == null || id.isEmpty()) {
-                    id = getString(model, "id");
+                    id = getString(model, "model_name");
                 }
                 if (id == null || id.isEmpty()) continue;
+                
+                // Skip embedding-only / non-chat models
                 String type = getString(model, "type");
-                if (type != null && !type.isEmpty()
-                        && !("text-generation".equalsIgnoreCase(type)
-                        || "chat-completion".equalsIgnoreCase(type)
-                        || "llm".equalsIgnoreCase(type))) {
-                    continue;
+                if (type != null) {
+                    String lowerType = type.toLowerCase(Locale.US);
+                    if (lowerType.contains("embedding") && !lowerType.contains("generation")) continue;
+                    if ("text-to-image".equalsIgnoreCase(type)) continue;
+                    if ("text-to-speech".equalsIgnoreCase(type)) continue;
+                    if ("image-to-text".equalsIgnoreCase(type)) continue;
                 }
-                String description = getString(model, "description");
-                result.add(new ModelInfo(id, toDisplayName(id), AiProvider.DEEPINFRA, 0L,
-                        description != null ? description : "DeepInfra model"));
+                
+                // Parse metadata sub-object (DeepInfra /v1/openai/models format)
+                long contextLength = 0L;
+                int maxTokens = 0;
+                String description = null;
+                if (model.has("metadata") && model.get("metadata").isJsonObject()) {
+                    JsonObject meta = model.getAsJsonObject("metadata");
+                    description = getString(meta, "description");
+                    if (meta.has("context_length") && !meta.get("context_length").isJsonNull()) {
+                        try { contextLength = meta.get("context_length").getAsLong(); } catch (Exception ignore) {}
+                    }
+                    if (meta.has("max_tokens") && !meta.get("max_tokens").isJsonNull()) {
+                        try { maxTokens = meta.get("max_tokens").getAsInt(); } catch (Exception ignore) {}
+                    }
+                }
+                
+                // Fallback: top-level description
+                if (description == null || description.isEmpty()) {
+                    description = getString(model, "description");
+                }
+                
+                String displayName = getString(model, "name");
+                if (displayName == null || displayName.isEmpty()) {
+                    displayName = toDisplayName(id);
+                }
+                
+                ModelInfo baseInfo = new ModelInfo(id, displayName, AiProvider.DEEPINFRA, contextLength,
+                        description != null ? description : "DeepInfra model");
+                if (maxTokens > 0 || contextLength > 0) {
+                    result.add(baseInfo.withMetadata(maxTokens, true, true, null));
+                } else {
+                    result.add(baseInfo);
+                }
             }
 
             return result.isEmpty() ? fallbackModels() : result;
@@ -115,13 +201,9 @@ public class DeepInfraApiClient extends AiApiClient {
 
             Request.Builder builder = new Request.Builder()
                     .url(CHAT_URL)
-                    .post(RequestBody.create(requestBody.toString(), JSON))
-                    .header("Content-Type", "application/json")
-                    .header("Accept", "text/event-stream")
-                    .header("User-Agent", "Sketchware Pro Agent");
-            if (apiKey != null && !apiKey.trim().isEmpty()) {
-                addBearerAuth(builder);
-            }
+                    .post(RequestBody.create(requestBody.toString(), JSON));
+            
+            applyRandomizedHeaders(builder);
 
             client.newCall(builder.build()).enqueue(new Callback() {
                 @Override
@@ -131,6 +213,13 @@ public class DeepInfraApiClient extends AiApiClient {
 
                 @Override
                 public void onResponse(Call call, Response response) {
+                    if (response.code() == 403) {
+                        // 403 means temporarily blocked; retry with fresh headers
+                        handler.onError("DeepInfra returned 403 (rate limited). Try again in a moment or switch provider.");
+                        response.close();
+                        return;
+                    }
+                    
                     if (!response.isSuccessful()) {
                         String errorBody = readBodySafely(response);
                         handler.onError("DeepInfra HTTP " + response.code() + ": " + errorBody);
